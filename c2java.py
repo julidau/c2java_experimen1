@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """c2java.py - translate C into Java. Every folder becomes one class named after the folder, every C function a
-static method. Pipeline per .c file: cpp (with line markers) -> cc2ast (JSON AST) -> this translator.
+static method (or struct method, below). Pipeline per .c file: cpp (with line markers) -> cc2ast (JSON AST) -> this translator.
 
 Memory model (runtime/*.java): one flat C address space owned by the Mem singleton (malloc/free, stack frames,
 lookup table of live blocks). Pointers are Ptr handles (address + runtime CType); arrays, structs and variables
@@ -8,6 +8,10 @@ whose address is taken live in that memory, all other scalars are plain Java loc
 Calls to functions defined in another translated folder go to that folder's class; calls to functions that are
 only declared in a header go to a class named after the header (printf -> stdio.printf). Only malloc, calloc,
 realloc and free are implemented here (by Mem).
+
+Structs and unions defined in a translated folder become nested classes of the folder class (typed views of the
+struct in Mem, see runtime/Struct.java); a function whose first parameter points to such a struct becomes an
+instance method of it.
 
 Usage: c2java.py [-o outdir] [-I dir]... folder [folder...]"""
 import json, os, re, subprocess, sys, tempfile
@@ -36,8 +40,10 @@ FLT, DBL, LDBL, VOID, CBOOL, Z = ('f', 4), ('f', 8), ('f', 16), ('v',), ('B',), 
 class Struct:
     anon = 0
     def __init__(s, tag, union):
+        s.named = bool(tag)
         if not tag: Struct.anon += 1; tag = 'anon%d' % Struct.anon
         s.tag, s.union, s.fields, s.size, s.align, s.done, s.why = tag, union, [], 0, 1, False, ''
+        s.home = s.jname = None                  # folder class and nested class name of a struct translated to a class
     def layout(s, members):                      # gcc x86-64 rules, including bit-fields
         bit = 0
         for name, t, w in members:
@@ -63,6 +69,25 @@ class Struct:
                 r = t[1].field(n)
                 if r: return r[0], off + r[1], r[2]
         return None
+    def flat(s, base=0):                         # named members, anonymous struct/union members flattened
+        for name, t, off, bf in s.fields:
+            if name is None and t[0] == 's': yield from t[1].flat(base + off)
+            elif name is not None: yield name, t, base + off, bf
+    def byoff(s, off, t, bf):
+        for name, ft, o, b in s.flat():
+            if o == off and ft == t and b == bf: return name
+
+
+# names a struct class must not use for accessors/methods (Ptr, Struct and Object members, generated statics)
+RESERVED = set('''addr type add off cast diff isNull i8 i8s i16 i16s i32 i32s i64 i64s f32 f32s f64 f64s ptr ptrs equals
+hashCode toString getClass notify notifyAll wait clone finalize at alloca global'''.split())
+JTYPES = set('Struct Mem Ptr CType P String Object Math System Integer Long Short Byte Double Float Boolean Character '
+             'Override Function Number Class Void Thread Exception Error Runtime'.split())
+def accn(n): j = jid(n); return j + '_' if j in RESERVED else j    # accessor name of a struct member
+def sclass(t):                                   # the class-struct a C type stands for (struct value or pointer to one)
+    if t[0] == 'p': t = t[1]
+    return t[1] if t[0] == 's' and t[1].home else None
+def sref(st): return st.jname if CUR is not None and CUR.name == st.home else st.home + '.' + st.jname
 
 
 def size(t):
@@ -86,6 +111,7 @@ def jt(t):
         if t[1] > 8: raise Unsup('128-bit integers')
         return {1: 'byte', 2: 'short', 4: 'int', 8: 'long'}[t[1]]
     if k == 'f': return 'float' if t[1] == 4 else 'double'
+    if k in 'ps' and sclass(t) and (k == 's' or t[1][0] == 's'): return sref(sclass(t))
     if k in 'pasf' or k == 'fn': return 'Ptr'
     if k in 'Bzv': return {'B': 'byte', 'z': 'boolean', 'v': 'void'}[k]
     raise Unsup('unsupported type (%s)' % k)
@@ -100,7 +126,7 @@ def tn(t):
     if k == 'i': return ('U' if t[2] else 'I') + str(8 * t[1])
     if k == 'p': return tn(t[1]) + '_p'
     if k == 'a': return '%s_%d' % (tn(t[1]), t[2] or 0)
-    if k == 's': return re.sub(r'\W', '_', t[1].tag)
+    if k == 's': return t[1].jname or re.sub(r'\W', '_', t[1].tag)
     return {'f': 'F%d' % (8 * t[1]) if k == 'f' else '', 'B': 'BOOL', 'v': 'VOID', 'fn': 'FN'}.get(k, k)
 def rt(t):
     c = rt0(t)
@@ -114,6 +140,7 @@ def rt0(t):                                     # Java expression for the runtim
     if k == 'fn': return 'CType.FN'
     if k == 'p': return 'CType.ptr(%s)' % rt(t[1])
     if k == 'a': return 'CType.arr(%s, %d)' % (rt(t[1]), t[2] or 0)
+    if k == 's' and t[1].home: return sref(t[1]) + '.TYPE'
     if k == 's': return 'CType.named("%s %s", %d)' % ('union' if t[1].union else 'struct', t[1].tag, size(t))
     raise Unsup('unsupported type (%s)' % k)
 def promote(t): return INT if t[0] in 'Bz' or t[0] == 'i' and t[1] < 4 else t
@@ -128,7 +155,29 @@ def wrap(v, t):
     if t[0] in 'zB': return int(bool(v))
     bits = 8 * size(t); v &= (1 << bits) - 1
     return v - (1 << bits) if not t[2] and v >> (bits - 1) else v
-def default(t): return {'Ptr': 'Mem.NULL', 'boolean': 'false'}.get(jt(t), '0')
+def default(t):
+    if t[0] in 'ps': return sref(sclass(t)) + '.NULL' if sclass(t) else 'Mem.NULL'
+    return {'boolean': 'false'}.get(jt(t), '0')
+def spath(code, t, off, ft, bf):                 # accessor chain reaching the member at byte offset off of object t
+    if t[0] == 'a' and sclass(t[1]) and t[1][0] == 's' and size(t[1]):
+        i, off = divmod(off, size(t[1]))
+        return spath(code if i == 0 else '%s.add(%d)' % (code, i), t[1], off, ft, bf)
+    st = sclass(t) if t[0] == 's' else None
+    if not st or not st.done: return None
+    for name, mt, o, b in st.flat():
+        if o == off and mt == ft and b == bf: return Field(code, st, name, True)
+    for name, mt, o, b in st.flat():
+        if mt[0] in 'as' and b is None and o <= off < o + size(mt):
+            r = spath('%s.%s()' % (code, accn(name)), mt, off - o, ft, bf)
+            if r: return r
+def castp(c, t):                                 # Java code of pointer c converted to C pointer type t
+    st = sclass(t)
+    if st and t[1][0] == 's': return X('%s.at(%s)' % (sref(st), c), t)
+    return X('%s.cast(%s)' % (c, rt(t[1])), t)
+def alloc(t, kind):                              # (Java code, Java type) allocating an object of type t (alloca/global)
+    st = sclass(t) if t[0] == 's' else sclass(t[1]) if t[0] == 'a' and t[1][0] == 's' else None
+    if st: return '%s.%s(%s)' % (sref(st), kind, '' if t[0] == 's' else t[2] or 0), sref(st)
+    return 'M.%s(%d, %s)' % (kind, size(t), rt(t[1] if t[0] == 'a' else t)), 'Ptr'
 def adjust(t): return ('p', t[1]) if t[0] == 'a' else ('p', t) if t[0] == 'fn' else t
 
 
@@ -256,6 +305,12 @@ def chain_has(s, kind):
         if s['k'] == kind: return True
         s = s.get('s')
     return False
+def assigned(body, n):                           # is variable n modified in body?
+    for x in walk(body):
+        k, l = x.get('k'), x.get('l') if x.get('k') == 'assign' else x.get('e')
+        if (k == 'assign' or k == 'post' or k == 'unary' and x.get('op') in ('++', '--')) and \
+                strip(l).get('k') == 'id' and strip(l)['v'] == n: return True
+    return False
 def breaks(s):
     if not isinstance(s, dict): return False
     if s.get('k') == 'break': return True
@@ -265,7 +320,7 @@ def breaks(s):
 
 # ------------------------------------------------------------------ lvalues
 class Var:
-    def __init__(s, kind, code, t): s.kind, s.code, s.t = kind, code, t
+    def __init__(s, kind, code, t, own=False): s.kind, s.code, s.t, s.own = kind, code, t, own   # own: field of this class
 class Fun:
     def __init__(s, name, t, cls, jname): s.name, s.t, s.cls, s.jname = name, t, cls, jname
 
@@ -287,32 +342,35 @@ class Memv:                                       # object in C memory: a = Java
         if s.pure: return s.a, s.a
         tmp = g.tmp()
         return '(%s = %s)' % (tmp, s.a), tmp
-    def load(s, a): return '%s.%s(%s)' % (a, acc(s.t), rt(s.t[1]) if s.t[0] == 'p' else '')
+    def load(s, a):
+        c = '%s.%s(%s)' % (a, acc(s.t), rt(s.t[1]) if s.t[0] == 'p' else '')
+        return '(%s) %s' % (jt(s.t), c) if sclass(s.t) else c
+    def lx(s, a): return X(s.load(a), s.t, p=13 if sclass(s.t) else 15)
     def store(s, a, v): return '%s.%ss(%s)' % (a, acc(s.t), v)
     def get(s, g):
         t = s.t
-        if t[0] == 'a': return X(s.a if s.rty == t[1] else s.a + '.cast(%s)' % rt(t[1]), ('p', t[1]))
-        if t[0] == 's': return X(s.a, t)
+        if t[0] == 'a': return X(s.a, ('p', t[1])) if s.rty == t[1] else castp(s.a, ('p', t[1]))
+        if t[0] == 's': return X(s.a, t) if s.rty == t else X(castp(s.a, ('p', t)).c, t)
         if t[0] == 'fn': raise Unsup('function used as object')
-        return s.bfget(s.a) if s.bf else X(s.load(s.a), t)
+        return s.bfget(s.a) if s.bf else s.lx(s.a)
     def addr(s, g):
         if s.bf: raise Unsup('address of bit-field')
-        return X(s.a if s.rty == s.t else s.a + '.cast(%s)' % rt(s.t), ('p', s.t))
+        return X(s.a, ('p', s.t)) if s.rty == s.t else castp(s.a, ('p', s.t))
     def assign(s, g, v):
-        if s.t[0] == 's': return X('M.copy(%s, %s, %d)' % (s.a, g.conv(v, s.t).c, size(s.t)), s.t)
+        if s.t[0] == 's': return X('M.copy(%s, %s, %d)' % (s.addr(g).c, g.conv(v, s.t).c, size(s.t)), s.t)
         if s.t[0] == 'a': raise Unsup('array assignment')
         if s.bf: a1, a2 = s.split(g); return s.bfset(a1, a2, g.conv(v, s.t))
         return X(s.store(s.a, g.conv(v, s.t).c), s.t)
     def update(s, g, f):
         a1, a2 = s.split(g)
         if s.bf: return s.bfset(a1, a2, f(s.bfget(a2)))
-        return X(s.store(a1, f(X(s.load(a2), s.t)).c), s.t)
+        return X(s.store(a1, f(s.lx(a2)).c), s.t)
     def incdec(s, g, op, post):
         one = K(1, INT)
         if not post: return s.update(g, lambda cur: g.conv(g.binop(op[0], cur, one), s.t))
         if s.bf: raise Unsup('post-increment of a bit-field')
         a1, a2 = s.split(g)
-        new = g.conv(g.binop(op[0], X(s.load(a2), s.t), one), s.t)
+        new = g.conv(g.binop(op[0], s.lx(a2), one), s.t)
         return X('Mem.first(%s, %s)' % (s.load(a1), s.store(a2, new.c)), s.t)
     def masks(s):
         sh, wd = s.bf; L = 'L' if size(s.t) == 8 else ''
@@ -329,12 +387,42 @@ class Memv:                                       # object in C memory: a = Java
         return X(s.store(a1, '(%s) (%s)' % (jt(s.t), c) if size(s.t) < (B // 8) or size(s.t) < 4 else c), s.t)
 
 
+class Field:                                      # member of a class-struct, reached through its accessors
+    def __init__(s, b, st, name, pure):
+        s.b, s.st, s.name, s.pure = b, st, accn(name), pure
+        s.t, s.off, s.bf = st.field(name)
+    def gt(s): return ('p', s.t[1]) if s.t[0] == 'a' else (INT if size(s.t) < 8 else s.t) if s.bf else s.t
+    def split(s, g):
+        if s.pure: return s.b, s.b
+        tmp = g.tmp(sref(s.st))
+        return '(%s = %s)' % (tmp, s.b), tmp
+    def get(s, g, b=None): return X('%s.%s()' % (b or s.b, s.name), s.gt())
+    def addr(s, g):
+        if s.bf: raise Unsup('address of bit-field')
+        if s.t[0] == 's': return X(s.get(g).c, ('p', s.t))
+        return castp(s.b if s.off == 0 else '%s.off(%d)' % (s.b, s.off), ('p', s.t))
+    def assign(s, g, v):
+        if s.t[0] == 's': return X('M.copy(%s, %s, %d)' % (s.get(g).c, g.conv(v, s.t).c, size(s.t)), s.t)
+        if s.t[0] == 'a': raise Unsup('array assignment')
+        return X('%s.%s(%s)' % (s.b, s.name, g.conv(v, s.t).c), s.t)
+    def update(s, g, f):
+        b1, b2 = s.split(g)
+        return X('%s.%s(%s)' % (b1, s.name, g.conv(f(s.get(g, b2)), s.t).c), s.t)
+    def incdec(s, g, op, post):
+        one = K(1, INT)
+        if not post: return s.update(g, lambda cur: g.binop(op[0], cur, one))
+        b1, b2 = s.split(g)
+        new = g.conv(g.binop(op[0], s.get(g, b2), one), s.t)
+        return X('Mem.first(%s, %s.%s(%s))' % (s.get(g, b1).c, b2, s.name, new.c), s.t)
+
+
 # ------------------------------------------------------------------ class output
 class Cls:
     def __init__(s, name, folder):
         s.name, s.folder, s.files = name, folder, []
         s.strings, s.fnrefs, s.fnlines, s.fields, s.init, s.methods = {}, {}, [], [], [], []
         s.defined, s.main, s.ctypes = set(), None, {}
+        s.smethods, s.nested = {}, []            # struct jname -> instance methods; rendered struct classes
     def ctype(s, name, expr):
         n = '$T_' + name
         while s.ctypes.get(n, expr) != expr: n += '_'
@@ -343,25 +431,29 @@ class Cls:
     def string(s, b):
         if b not in s.strings: s.strings[b] = '$s%d' % (len(s.strings) + 1)
         return s.strings[b]
-    def fnref(s, fi):
+    def fnref(s, fi, meth):
         key = (fi.cls, fi.jname)
         if key not in s.fnrefs:
             ret, ps, va = fi.t[1:4]
             if va: raise Unsup('pointer to variadic function ' + fi.name)
             tgt = fi.jname if fi.cls == s.name else fi.cls + '.' + fi.jname
-            call = '%s(%s)' % (tgt, ', '.join('(%s) a[%d]' % (jt(p), i) for i, p in enumerate(ps)))
+            a = ['(%s) a[%d]' % (jt(p), i) for i, p in enumerate(ps)]
+            if meth: tgt, a = '(%s).%s' % (a[0], meth), a[1:]
+            call = '%s(%s)' % (tgt, ', '.join(a))
             name = s.fnrefs[key] = '$f_' + ('' if fi.cls == s.name else fi.cls + '_') + fi.jname
             s.fnlines.append('    static final Ptr %s = M.fn("%s.%s", a -> %s);' % (
                 name, fi.cls, fi.jname, '{ %s; return null; }' % call if ret[0] == 'v' else call))
         return s.fnrefs[key]
     def render(s):
         L = ['// Generated by c2java from %s/ (%s).' % (os.path.basename(s.folder), ', '.join(s.files)),
-             '// Each C function is a static method; pointers are Ptr handles from the Mem factory.',
+             '// C functions are static methods, structs nested classes (typed pointers into Mem) whose methods are the',
+             '// functions taking a pointer to them as first argument; other pointers are Ptr handles from the Mem factory.',
              'public final class %s {' % s.name, '    private %s() {}' % s.name, '', '    static final Mem M = Mem.get();']
         L += ['    static final Ptr %s = M.str(%s);' % (n, jstr(b)) for b, n in s.strings.items()]
         L += ['    static final CType %s = %s;' % (n, e) for n, e in s.ctypes.items()]
         L += s.fnlines + s.fields
         if s.init: L += ['    static {'] + s.init + ['    }']
+        for n in s.nested: L += [''] + n
         for m in s.methods: L += [''] + m
         if s.main is not None:
             call = 'main(args.length + 1, M.argv("%s", args))' % s.name if s.main[1] else 'main()'
@@ -371,10 +463,45 @@ class Cls:
         return '\n'.join(L + ['}', ''])
 
 
+def render_struct(cls, st, meths):
+    """Nested class for a C struct/union: a typed view of the struct in Mem's memory with member accessors."""
+    j, n = st.jname, st.size
+    L = ['    /** C %s %s (%d bytes): typed pointer into Mem; members are accessors, functions taking a %s* are methods. */'
+         % ('union' if st.union else 'struct', st.tag if not st.tag.startswith('anon') else j, n, j),
+         '    public static final class %s extends Struct {' % j,
+         '        public static final CType TYPE = CType.struct("%s.%s", %d, %s::new);' % (cls.name, j, n, j),
+         '        public static final %s NULL = at(Mem.NULL);' % j,
+         '        private %s(Ptr p) { super(p); }' % j,
+         '        public static %s at(Ptr p) { return (%s) p.cast(TYPE); }  // (%s*) p' % (j, j, j),
+         '        public static %s alloca() { return M.alloca(%d, TYPE); }  // on the C stack, freed on return' % (j, n),
+         '        public static %s alloca(long n) { return M.alloca(n * %d, TYPE); }' % (j, n),
+         '        public static %s global() { return M.global(%d, TYPE); }  // static storage' % (j, n),
+         '        public static %s global(long n) { return M.global(n * %d, TYPE); }' % (j, n),
+         '        @Override public %s add(long n) { return (%s) p.add(n); }' % (j, j), '']
+    for name, t, off, bf in st.flat():
+        a, P = accn(name), 'p' if off == 0 else 'p.off(%d)' % off
+        if bf:
+            m = Memv(P, t, None, True, bf)
+            g = m.bfget(P)
+            L.append('        public %s %s() { return %s; }' % (jt(g.t), a, g.c))
+            L.append('        public %s %s(%s v) { %s; return v; }' % (jt(t), a, jt(t), m.bfset(P, P, X('v', t)).c))
+        elif t[0] == 'a':
+            L.append('        public %s %s() { return %s; }' % (jt(('p', t[1])), a, castp(P, ('p', t[1])).c))
+        elif t[0] == 's':
+            L.append('        public %s %s() { return %s; }' % (jt(t), a, castp(P, ('p', t)).c))
+        else:
+            m = Memv(P, t, None, True)
+            L.append('        public %s %s() { return %s; }' % (jt(t), a, m.load(P)))
+            L.append('        public %s %s(%s v) { return %s; }' % (jt(t), a, jt(t), m.store(P, 'v')))
+    for m in meths: L += [''] + ['    ' + l if l else l for l in m]
+    return L + ['    }']
+
+
 # ------------------------------------------------------------------ the translator (one per C file)
 class FnState:
     def __init__(s, name, ret, addr):
         s.name, s.ret, s.addr, s.temps, s.used, s.n, s.alloca = name, ret, addr, [], set(), 0, False
+        s.meth = False                            # generating an instance method of a struct class
     def new(s, p): s.n += 1; return '%s%d' % (p, s.n)
 
 
@@ -389,9 +516,9 @@ class Gen:
             if n in sc: return sc[n]
     def declare(s, n, v): s.scopes[-1][n] = v
     def emit(s, line): s.o.append('    ' * s.ind + line)
-    def tmp(s):
+    def tmp(s, jty='Ptr'):
         if not s.fn: raise Unsup('expression too complex for a static initializer')
-        t = s.fn.new('$t'); s.fn.temps.append(t); return t
+        t = s.fn.new('$t'); s.fn.temps.append((jty, t)); return t
     def newlocal(s, n):
         base = jn = jid(n); i = 1
         while jn in s.fn.used: i += 1; jn = '%s_%d' % (base, i)
@@ -457,10 +584,12 @@ class Gen:
             for sc in reversed(s.tags):
                 if tag in sc: return ('s', sc[tag])
             st = s.tags[0][tag] = Struct(tag, union)          # forward reference
+            s.prog.name_struct(st, None, s.origin)
             return ('s', st)
         st = s.tags[-1].get(tag) if tag else None
         if st is None or st.done: st = Struct(tag, union)
         if tag: s.tags[-1][tag] = st
+        if tag and len(s.tags) == 1: s.prog.name_struct(st, 'tag:' + tag, s.origin)
         try:
             mem = []
             for f in x['fields']:
@@ -472,6 +601,7 @@ class Gen:
                     mem.append((n, t, s.const(it['bits']) if 'bits' in it else None))
             st.layout(mem)
         except Unsup as e: st.why = '(%s)' % e
+        s.prog.register(st)
         return ('s', st)
     def enum(s, x):
         v = -1
@@ -538,10 +668,13 @@ class Gen:
         if f[0] == 'B': f = UCHAR; x = X(x.c, UCHAR, x.k, x.p, x.j)
         if t[0] == 'p':
             if f[0] == 'p':
-                if f[1] == t[1] or t[1] == VOID or x.c == 'Mem.NULL': return X(x.c, t, None, x.p)
-                return X('%s.cast(%s)' % (w(x, 15), rt(t[1])), t)
+                if f[1] == t[1] or t[1] == VOID: return X(x.c, t, None, x.p)
+                if x.c == 'Mem.NULL': return X(default(t), t)
+                return castp(w(x, 15), t)
             if f[0] == 'i':
-                return X('Mem.NULL', t) if x.k == 0 else X('M.ptr(%s, %s)' % (s.conv(x, LONG).c, rt(t[1])), t)
+                if x.k == 0: return X(default(t), t)
+                c = 'M.ptr(%s, %s)' % (s.conv(x, LONG).c, rt(t[1]))
+                return X('(%s) %s' % (jt(t), c), t, p=13) if sclass(t) else X(c, t)
             raise Unsup('invalid conversion to pointer')
         if f[0] == 'p':
             if t[0] == 'i': return s.conv(X('%s.addr()' % w(x, 15), ULONG), t, box)
@@ -588,7 +721,7 @@ class Gen:
                     return X(s.cls.string(s.fn.name.encode()), ('p', CHAR))
                 raise Unsup("undeclared identifier '%s'" % n)
             if d[0] == 'enum': return K(d[1], INT)
-            if d[0] == 'func': return X(s.cls.fnref(d[1]), ('p', d[1].t))
+            if d[0] == 'func': return X(s.cls.fnref(d[1], s.prog.meth(d[1])), ('p', d[1].t))
             if d[0] == 'typedef': raise Unsup('type name used as a value')
             return s.lv(e).get(s)
         if k == 'paren': return s.rv(e['e'])
@@ -613,7 +746,8 @@ class Gen:
             d = s.lookup(e['v'])
             if not d or d[0] != 'var': raise Unsup("'%s' is not a variable" % e['v'])
             v = d[1]
-            return Reg(v.code, v.t) if v.kind == 'reg' else Memv(v.code, v.t, v.t[1] if v.t[0] == 'a' else v.t, True)
+            code = s.cls.name + '.' + v.code if v.own and s.fn and s.fn.meth else v.code
+            return Reg(code, v.t) if v.kind == 'reg' else Memv(code, v.t, v.t[1] if v.t[0] == 'a' else v.t, True)
         if k == 'unary' and e['op'] == '*':
             p = s.rv(e['e'])
             if p.t[0] != 'p': raise Unsup('dereferencing a non-pointer')
@@ -630,6 +764,7 @@ class Gen:
             f = st[1].field(e['m'])
             if not f: raise Unsup('no member %s in struct %s' % (e['m'], st[1].tag))
             base = w(b, 15)
+            if st[1].home: return Field(base, st[1], e['m'], pure(e))
             return Memv(base if f[1] == 0 else '%s.off(%d)' % (base, f[1]), f[0], st, pure(e), f[2])
         raise Unsup('not an lvalue (%s)' % k)
     def x_num(s, e):
@@ -772,9 +907,11 @@ class Gen:
             if d[0] == 'func':
                 fi = d[1]; ret, ps, va = fi.t[1:4]
                 if len(args) < len(ps): raise Unsup('too few arguments to ' + n)
-                a = [s.conv(s.rv(x), ps[i]).c if i < len(ps) else s.box(s.rv(x)) for i, x in enumerate(args)]
-                tgt = fi.jname if fi.cls == s.cls.name else fi.cls + '.' + fi.jname
-                return X('%s(%s)' % (tgt, ', '.join(a)), ret)
+                a = [s.conv(s.rv(x), ps[i]) if i < len(ps) else X(s.box(s.rv(x)), VOID) for i, x in enumerate(args)]
+                m = s.prog.meth(fi)
+                if m: return X('%s.%s(%s)' % (w(a[0], 15), m, ', '.join(x.c for x in a[1:])), ret)
+                own = fi.cls == s.cls.name and not (s.fn and s.fn.meth)
+                return X('%s(%s)' % (fi.jname if own else fi.cls + '.' + fi.jname, ', '.join(x.c for x in a)), ret)
         fp = s.rv(f)
         if fp.t[0] != 'p' or fp.t[1][0] != 'fn': raise Unsup('call of a non-function')
         ret, ps, va = fp.t[1][1:4]
@@ -941,7 +1078,7 @@ class Gen:
 
     # ---- declarations
     def init_lines(s, a, t, init):                  # statements initialising the object at Ptr code a
-        saved, s.o = s.o, []
+        saved, s.o, s.iroot = s.o, [], (a, t)
         ind, s.ind = s.ind, 0
         try:
             if init['k'] == 'initlist': s.ilist(a, t, deque((i.get('des') or [], i['v']) for i in init.get('items') or ()), True, 0)
@@ -950,12 +1087,15 @@ class Gen:
         finally: s.o, s.ind = saved, ind
     def store(s, a, off, t, v, bf):
         p = a if off == 0 else '%s.off(%d)' % (a, off)
+        ra, rt_ = getattr(s, 'iroot', (None, None))
+        f = spath(a, rt_, off, t, bf) if ra == a else None
         if t[0] == 'a' and v['k'] == 'str' and t[1][0] == 'i' and t[1][1] == 1:
             b = strbytes(v['v'])
+            if f: p = f.get(s).c
             s.emit('M.copy(%s, %s, %d);' % (p, s.cls.string(b), min(len(b) + 1, size(t)))); return
         if t[0] == 'a': raise Unsup('array initialised from an expression')
-        x = Memv(p, t, None, True, bf).assign(s, s.rv(v))
-        if pure(v) and x.c.startswith('M.copy') or True: s.emit(x.c + ';')
+        x = (f or Memv(p, t, t if (ra, off) == (a, 0) and rt_ == t else None, True, bf)).assign(s, s.rv(v))
+        s.emit(x.c + ';')
     def members(s, t):
         if t[0] == 'a': return lambda i: (t[1], i * size(t[1]), None) if t[2] is None or i < t[2] else None
         fs = [f for f in t[1].fields if f[0] is not None or f[1][0] == 's']
@@ -1009,7 +1149,8 @@ class Gen:
             if 'static' in ks: s.define_global(name, '%s$%s' % (jid(name), s.fn.name), t, init, True, local=True); continue
             jn = s.newlocal(name)
             if t[0] in 'as' or name in s.fn.addr:
-                out.append(('stmt', 'Ptr %s = M.alloca(%d, %s);' % (jn, size(t), rt(t[1] if t[0] == 'a' else t))))
+                code, jty = alloc(t, 'alloca')
+                out.append(('stmt', '%s %s = %s;' % (jty, jn, code)))
                 s.fn.alloca = True
                 s.declare(name, ('var', Var('mem', jn, t)))
                 if init: out += [('stmt', l) for l in s.init_lines(jn, t, init)]
@@ -1022,7 +1163,7 @@ class Gen:
         if t[0] == 'fn': return s.declare_func(name, t, ks)
         cls, jn = s.prog.resolve(name, s.file, s.origin)
         mem = t[0] in 'as' or name in s.prog.addr
-        s.scopes[0][name] = ('var', Var('mem' if mem else 'reg', jn if cls == s.cls.name else cls + '.' + jn, t))
+        s.scopes[0][name] = ('var', Var('mem' if mem else 'reg', jn if cls == s.cls.name else cls + '.' + jn, t, cls == s.cls.name))
     def declare_func(s, name, t, ks):
         d = s.scopes[0].get(name)
         if d and d[0] == 'func':
@@ -1036,7 +1177,9 @@ class Gen:
         for it in d.get('items') or ():
             name, t = s.dtype(it.get('d'), bt)
             if not name: continue
-            if 'typedef' in ks: s.declare(name, ('typedef', t)); continue
+            if 'typedef' in ks:
+                if t[0] == 's' and not t[1].named and not t[1].home: s.prog.name_struct(t[1], 'typedef:' + name, s.origin)
+                s.declare(name, ('typedef', t)); continue
             init = it.get('v')
             if t[0] == 'a' and t[2] is None and init: t = s.complete(t, init)
             s.global_ref(name, t, ks)
@@ -1046,7 +1189,7 @@ class Gen:
     def define_global(s, name, jn, t, init, static, local=False):
         cls = s.cls
         mem = t[0] in 'as' or name in s.prog.addr or local and name in s.fn.addr
-        if local: s.declare(name, ('var', Var('mem' if mem else 'reg', jn, t)))
+        if local: s.declare(name, ('var', Var('mem' if mem else 'reg', jn, t, True)))
         if jn in cls.defined and not init: return
         first = jn not in cls.defined; cls.defined.add(jn)
         mod = 'private static' if static else 'public static'
@@ -1054,7 +1197,8 @@ class Gen:
         s.fn, s.o, s.ind = None, [], 2
         try:
             if mem:
-                if first: cls.fields.append('    %s final Ptr %s = M.global(%d, %s);' % (mod, jn, size(t), rt(t[1] if t[0] == 'a' else t)))
+                code, jty = alloc(t, 'global')
+                if first: cls.fields.append('    %s final %s %s = %s;' % (mod, jty, jn, code))
                 if init:
                     for l in s.init_lines(jn, t, init): s.emit(l)
             else:
@@ -1076,26 +1220,37 @@ class Gen:
         fi.t = ('fn', t[1], ps, va)
         ret = t[1]
         s.fn = FnState(name, ret, addr_taken(it['body']))
+        meth = s.prog.meth(fi)                    # first parameter points to a struct class: instance method
+        s.fn.meth = bool(meth)
+        out = s.cls.smethods.setdefault(sclass(ps[0]).jname, []) if meth else s.cls.methods
         s.scopes.append({}); s.tags.append({})
         sig, pro, mem = [], [], False
         try:
-            for n, pt in zip(names, ps):
+            for i, (n, pt) in enumerate(zip(names, ps)):
                 if n is None: n = 'unused'
+                recv = meth and i == 0
+                if recv and n not in s.fn.addr and not assigned(it['body'], n):
+                    s.declare(n, ('var', Var('reg', 'this', pt))); continue
                 jn = s.newlocal(n)
+                src = 'this' if recv else jn + '$in'
                 if pt[0] == 's' or n in s.fn.addr:
                     mem = True
-                    sig.append('%s %s$in' % (jt(pt), jn))
-                    pro.append('Ptr %s = M.alloca(%d, %s);' % (jn, size(pt), rt(pt)))
-                    pro.append('M.copy(%s, %s$in, %d);' % (jn, jn, size(pt)) if pt[0] == 's' else '%s.%ss(%s$in);' % (jn, acc(pt), jn))
+                    if not recv: sig.append('%s %s$in' % (jt(pt), jn))
+                    code, jty = alloc(pt, 'alloca')
+                    if pt[0] == 's': pro.append('%s %s = M.copy(%s, %s, %d);' % (jty, jn, code, src, size(pt)))
+                    else: pro += ['%s %s = %s;' % (jty, jn, code), '%s.%ss(%s);' % (jn, acc(pt), src)]
                     s.declare(n, ('var', Var('mem', jn, pt)))
                 else:
-                    sig.append('%s %s' % (jt(pt), jn)); s.declare(n, ('var', Var('reg', jn, pt)))
+                    if recv: pro.append('%s %s = this;' % (jt(pt), jn))
+                    else: sig.append('%s %s' % (jt(pt), jn))
+                    s.declare(n, ('var', Var('reg', jn, pt)))
             if va: sig.append('Object... va')
-            head = '    %s static %s %s(%s) {' % ('private' if 'static' in ks else 'public', jt(ret), fi.jname, ', '.join(sig))
+            head = '    %s %s%s %s(%s) {' % ('private' if 'static' in ks else 'public', '' if meth else 'static ', jt(ret),
+                                          meth or fi.jname, ', '.join(sig))
             s.o, s.ind = [], 2
             tr = MARK.split(first_trivia(it))[-1]
             hd, rest = tr.split('\n', 1) if '\n' in tr else (tr, '')
-            if s.cls.methods and COM.findall(hd): s.cls.methods[-1][-1] += ' ' + ' '.join(COM.findall(hd))
+            if out and COM.findall(hd): out[-1][-1] += ' ' + ' '.join(COM.findall(hd))
             doc = ['    ' + (l if i == 0 or not l.strip().startswith('*') else ' ' + l.strip()) for c in COM.findall(rest) for i, l in enumerate(jcom(c))]
             if va: raise Unsup('definition of a variadic function')
             s.block(it['body'], pro, mem, ret)
@@ -1103,12 +1258,12 @@ class Gen:
             if s.fn.alloca and not mem and not any('M.frame()' in l for l in body[:1]):
                 body = ['        int $fp0 = M.frame();', '        try {'] + ['    ' + l for l in body] + \
                        ['        } finally {', '            M.unframe($fp0);', '        }']
-            s.cls.methods.append(doc + [head] + ['        Ptr %s = null;' % x for x in s.fn.temps] + body + ['    }'])
+            out.append(doc + [head] + ['        %s %s = null;' % x for x in s.fn.temps] + body + ['    }'])
             if name == 'main': s.cls.main = (ret[0] != 'v', len(ps) >= 2)
         except Unsup as e:
             if 'head' not in locals(): raise
             print('c2java: %s: %s: %s' % (os.path.basename(s.file), name, e), file=sys.stderr)
-            s.cls.methods.append(doc + [head, '        throw new UnsupportedOperationException("c2java: %s");' % e, '    }'])
+            out.append(doc + [head, '        throw new UnsupportedOperationException("c2java: %s");' % e, '    }'])
         finally:
             s.fn = None; s.scopes.pop(); s.tags.pop()
 
@@ -1137,6 +1292,7 @@ class Prog:
     def __init__(s, folders):
         s.folders = {os.path.abspath(f): jid(re.sub(r'\W', '_', os.path.basename(os.path.abspath(f)))) for f in folders}
         s.defs, s.statics, s.addr = {}, {}, set()
+        s.skeys, s.sinfo, s.tagmap, s.sobjs, s.mnames = {}, {}, {}, {}, {}   # struct classes (see scan_structs)
     def hclass(s, origin):
         d = os.path.dirname(origin)
         if d in s.folders and not origin.endswith('.h'): return 'Extern'
@@ -1159,11 +1315,77 @@ class Prog:
                 for n in filter(None, defs):
                     if 'static' in ks: raw.append((f, n, cls))
                     else: s.defs[n] = (cls, jid(n))
+                s.scan_structs(it, origin, cls)
         count = {}
         for f, n, c in set(raw): count[(c, n)] = count.get((c, n), 0) + 1
         for f, n, c in raw:
             clash = count[(c, n)] > 1 or s.defs.get(n, ('',))[0] == c
             s.statics[(f, n)] = (c, jid(n) + ('_' + re.sub(r'\W', '_', os.path.basename(f)[:-2]) if clash else ''))
+        s.defined = set(s.defs.values()) | set(s.statics.values())
+        s.fnames = {}
+        for c, jn in s.defined: s.fnames.setdefault(c, set()).add(jn)
+
+    # ---- struct classes: every struct/union defined at file scope of a translated folder becomes a nested class
+    def scan_structs(s, it, origin, home):
+        spec = it.get('spec') or []
+        td = [dname(x.get('d')) for x in it.get('items') or () if inner(x.get('d')) is None] \
+            if it['k'] == 'decl' and 'typedef' in kws(spec) else []
+        def fieldnames(n):
+            for f in n.get('fields') or ():
+                if f.get('k') != 'decl': continue
+                if f.get('items'): yield from filter(None, (dname(x.get('d')) for x in f['items']))
+                else:
+                    for x in f.get('spec') or ():
+                        if x.get('k') == 'struct' and 'fields' in x: yield from fieldnames(x)
+        for n in walk(spec):
+            if n.get('k') != 'struct' or 'fields' not in n: continue
+            tag, names = n.get('name'), td if any(n is x for x in spec) else []
+            key = 'tag:' + tag if tag else 'typedef:' + names[0] if names else None
+            if not key: continue
+            if origin.endswith('.c'): key += '@' + origin
+            if (home, key) in s.skeys: continue
+            j = re.sub(r'^_+', '', (names or [tag])[0]) or 'S'
+            j = j[0].upper() + j[1:]
+            while (home, j) in s.sinfo or j == home or j in JKW or j in JTYPES or j in s.folders.values(): j += '_'
+            s.skeys[(home, key)] = j
+            s.sinfo[(home, j)] = {'prefixes': list(dict.fromkeys([j] + names + ([tag] if tag else []))),
+                                  'accs': {accn(x) for x in fieldnames(n)}}
+            if tag: s.tagmap.setdefault(tag, set()).add((home, j))
+    def name_struct(s, st, key, origin):            # give a C struct its class (home folder class, nested name)
+        if key is None:
+            c = s.tagmap.get(st.tag, ())
+            if len(c) == 1: st.home, st.jname = next(iter(c))
+            return
+        home = s.folders.get(os.path.dirname(origin))
+        if not home: return
+        if origin.endswith('.c'): key += '@' + origin
+        j = s.skeys.get((home, key))
+        if j: st.home, st.jname = home, j; s.register(st)
+    def register(s, st):
+        k = (st.home, st.jname)
+        if st.home and (k not in s.sobjs or st.done and not s.sobjs[k].done): s.sobjs[k] = st
+    def meth(s, fi):                                # method name if C function fi becomes an instance method
+        ret, ps, va = fi.t[1:4]
+        if va or not ps or fi.name == 'main' or (fi.cls, fi.jname) not in s.defined or ps[0][0] != 'p': return None
+        st = sclass(ps[0])
+        if not st or st.home != fi.cls: return None
+        key = (st.home, st.jname, fi.jname)
+        if key not in s.mnames:
+            info, fn = s.sinfo[(st.home, st.jname)], fi.jname
+            bad = lambda n: not re.fullmatch(r'[A-Za-z_]\w*', n) or n in info['accs'] or n in RESERVED or jid(n) != n \
+                or n == st.jname
+            r = None
+            for p in info['prefixes']:
+                if fn.lower().startswith(p.lower() + '_'): r = fn[len(p) + 1:]
+                elif fn.startswith(p[0].lower() + p[1:]) and fn[len(p):len(p) + 1].isupper(): r = fn[len(p)].lower() + fn[len(p) + 1:]
+                else: continue
+                if bad(r) or r in s.fnames.get(st.home, ()): r = None
+                else: break
+            if r is None:
+                r = fn
+                while bad(r): r += '_'
+            s.mnames[key] = r
+        return s.mnames[key]
 
 
 def parse(path, incs, predef):
@@ -1198,15 +1420,23 @@ def main(argv):
     asts = {c: parse(c, [f] + [os.path.abspath(x) for x in incs] + sysinc, predef) for f in files for c in files[f]}
     prog.analyze(asts)
     os.makedirs(out, exist_ok=True)
+    global CUR
+    classes = []
     for f, name in prog.folders.items():
-        global CUR
         cls = CUR = Cls(name, f)
         for c in files[f]:
             cls.files.append(os.path.basename(c))
             Gen(prog, cls, c).run(asts[c])
-        open(os.path.join(out, name + '.java'), 'w').write(cls.render())
-        print('wrote %s/%s.java' % (out, name), file=sys.stderr)
-    for r in ('Mem', 'Ptr', 'CType'):
+        classes.append(cls)
+    for cls in classes:
+        CUR = cls
+        for (home, j), st in prog.sobjs.items():
+            if home == cls.name:
+                if not st.done: st.fields, st.size = [], 0
+                cls.nested.append(render_struct(cls, st, cls.smethods.get(j, [])))
+        open(os.path.join(out, cls.name + '.java'), 'w').write(cls.render())
+        print('wrote %s/%s.java' % (out, cls.name), file=sys.stderr)
+    for r in ('Mem', 'Ptr', 'CType', 'Struct'):
         open(os.path.join(out, r + '.java'), 'w').write(open(os.path.join(HERE, 'runtime', r + '.java')).read())
 
 

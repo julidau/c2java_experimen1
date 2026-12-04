@@ -1,5 +1,6 @@
 /** A typed C pointer handed out by {@link Mem}. Arithmetic is scaled by the pointee type, loads/stores are little-endian.
-    Setters return the stored value so that C assignments can be used as expressions. */
+    Setters return the stored value so that C assignments can be used as expressions. Pointers to translated structs
+    are instances of the struct's class (see {@link Struct}). */
 public interface Ptr {
     long addr();
     CType type();                       // pointee type
@@ -16,5 +17,5 @@ public interface Ptr {
     float f32();   float f32s(float v);
     double f64();  double f64s(double v);
     Ptr ptr(CType pointee);             // load a pointer stored at this address
-    Ptr ptrs(Ptr v);
+    <T extends Ptr> T ptrs(T v);
 }

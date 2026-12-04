@@ -14,8 +14,8 @@ file.c ──cpp──▶ preprocessed C ──cc2ast──▶ JSON AST ──as
 | `cpp.c` | ~140 lines C | C preprocessor: macros (incl. `#`, `##`, variadic), conditionals, `#include`, `-D`/`-I`. **Comments are kept verbatim** instead of being replaced by a space. Emits `# 1 "file"` line markers. |
 | `cc2ast.c` | ~200 lines C | C11 + common GNU extensions parser → JSON AST. Each node keeps the whitespace/comments ("trivia") before the tokens it implies in a `w` array, so nothing is lost. |
 | `ast2c.py` | ~110 lines Python | AST → C. Byte-identical round trip. `-p` prints every expression fully parenthesized (used to verify the tree structure). |
-| `c2java.py` | ~1200 lines Python | AST → Java: one class per folder, every C function a static method. |
-| `runtime/` | ~220 lines Java | `Mem` (singleton pointer factory: malloc/calloc/realloc/free, stack frames, lookup table of live blocks), `Ptr` (typed pointer interface), `CType` (runtime type descriptors). |
+| `c2java.py` | ~1450 lines Python | AST → Java: one class per folder, C functions as static methods, structs as nested classes with accessors and methods. |
+| `runtime/` | ~270 lines Java | `Mem` (singleton pointer factory: malloc/calloc/realloc/free, stack frames, lookup table of live blocks), `Ptr` (typed pointer interface), `CType` (runtime type descriptors), `Struct` (base of the struct classes). |
 
 ## Build and use
 
@@ -44,6 +44,21 @@ available; the toolchain itself does not depend on gcc.
   casts, unions, `char**`, `&local`, struct copies and function pointers behave like C.
   Run with `-Dcmem.check=true` to bounds-check every access against the block lookup table;
   invalid/double `free` is always reported.
+* **Structs → nested classes.** Every struct/union defined at file scope of a translated
+  folder becomes a `public static final class` inside that folder's class (`mathlib.Vec`),
+  named after its typedef or tag. An instance is a *typed pointer* (`Vec extends Struct`,
+  `Struct implements Ptr`): the bytes stay in `Mem`, so `&s.field`, casts, `memcpy`, unions and
+  arrays of structs keep C semantics. Members become accessors: `v.x()` reads, `v.x(5)`
+  writes; nested structs and arrays return views (`r.hi().x()`, `r.name()`). The class
+  registers its `CType` with a view factory, so any pointer of that type the factory hands out
+  (casts, loads, `malloc` results, `NULL`) is an instance of the class: `Vec.at(p)` is
+  `(Vec*)p`, `Vec.NULL` is a typed null you can still call methods on, `Vec.alloca()` and
+  `Vec.global()` allocate one.
+* **Functions → methods.** A function defined in the struct's folder whose first parameter
+  is a pointer to the struct becomes an instance method, with the struct name stripped from
+  the function name where that is unambiguous: `vec_dot(&a, &b)` → `a.dot(b)`,
+  `list_push(list, 1)` → `list.list_push(1)`. It is called the same way through any pointer,
+  including from other folders. Everything else stays `static`.
 * **External calls.** Functions defined in another translated folder are called on that class
   (`mathlib.vec_add(a, b)`); functions only declared in a header are called on a class named
   after the header (`printf` → `stdio.printf`, `strlen` → `string.strlen`). Those classes are
@@ -53,12 +68,39 @@ available; the toolchain itself does not depend on gcc.
 Example (`tests/generated/` has full outputs):
 
 ```c
-long vec_dot(const Vec *a, const Vec *b) { return (long)a->x * b->x + (long)a->y * b->y; }
+typedef struct Node { int value; struct Node *next; } Node;
+Node *list_push(Node *head, int v) { Node *n = malloc(sizeof *n); n->value = v; n->next = head; return n; }
+int list_sum(const Node *n) { return n ? n->value + list_sum(n->next) : 0; }
+/* caller */ Node *list = NULL; list = list_push(list, 4); printf("%d\n", list_sum(list));
 ```
 ```java
-public static long vec_dot(Ptr a, Ptr b) {
-    return (long) a.i32() * (long) b.i32() + (long) a.off(4).i32() * (long) b.off(4).i32();
+public final class mathlib {
+    public static final class Node extends Struct {
+        public static final CType TYPE = CType.struct("mathlib.Node", 16, Node::new);
+        public static final Node NULL = at(Mem.NULL);
+        public static Node at(Ptr p) { return (Node) p.cast(TYPE); }  // (Node*) p
+        ...
+        public int value() { return p.i32(); }
+        public int value(int v) { return p.i32s(v); }
+        public Node next() { return (Node) p.off(8).ptr(Node.TYPE); }
+        public Node next(Node v) { return p.off(8).ptrs(v); }
+
+        public Node list_push(int v) {
+            Node n = Node.at(M.malloc(16L));
+            n.value(v);
+            n.next(this);
+            return n;
+        }
+
+        public int list_sum() {
+            return !this.isNull() ? this.value() + this.next().list_sum() : 0;
+        }
+    }
 }
+// caller (another folder)
+mathlib.Node list = mathlib.Node.NULL;
+list = list.list_push(4);
+stdio.printf($s1, list.list_sum());
 ```
 
 ### Limitations
@@ -81,7 +123,8 @@ Java, not idiomatic Java.
 * **Translator:** `tests/runall.sh` builds `tests/proj` (two folders: structs by value,
   linked lists, callbacks, bit-fields, unions, recursion, strings, argv) and `tests/algo`
   (generic `void*` sort, hash map with `struct entry **`, expression parser, matrices,
-  bitset) with gcc and through Java, and compares the output — identical, with bounds
+  bitset) and `tests/structs` (struct classes: nested structs, anonymous unions, an opaque
+  type, arrays of structs, methods through function pointers, address-taken receivers) with gcc and through Java, and compares the output — identical, with bounds
   checking enabled. `tests/stubs/` holds minimal `stdio`/`string` classes used only by
   these tests. `tests/bugs` shows the memory checks; `tests/tricky` shows graceful
   degradation on unsupported constructs.

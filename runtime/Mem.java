@@ -84,16 +84,19 @@ public final class Mem {
     // stack frames: locals that live in memory (arrays, structs, address-taken scalars)
     public int frame() { return stack.size(); }
     public void unframe(int f) { while (stack.size() > f) release(stack.remove(stack.size() - 1)); }
-    public Ptr alloca(long n, CType t) { Block b = alloc(n, t, "stack"); stack.add(b); return new P(b.addr, t); }
-    public Ptr global(long n, CType t) { return new P(alloc(n, t, "global").addr, t); }
+    public <T extends Ptr> T alloca(long n, CType t) { Block b = alloc(n, t, "stack"); stack.add(b); return make(b.addr, t); }
+    public <T extends Ptr> T global(long n, CType t) { return make(alloc(n, t, "global").addr, t); }
     /** Copy of a struct returned by value; valid until 16 further struct returns. */
-    public Ptr ret(Ptr src, long n) {
+    public <T extends Ptr> T ret(T src, long n) {
         if (rets[ret] != null) release(rets[ret]);
         Block b = rets[ret] = alloc(n, src.type(), "return value"); ret = (ret + 1) % rets.length;
-        return copy(new P(b.addr, src.type()), src, n);
+        return copy(make(b.addr, src.type()), src, n);
     }
 
-    public Ptr ptr(long addr, CType t) { return addr == 0 ? NULL : new P(addr, t); }
+    public Ptr ptr(long addr, CType t) { return addr == 0 && t.view == null ? NULL : make(addr, t); }
+    /** A pointer of type t; for a struct class type, an instance of that class (the type's view). */
+    @SuppressWarnings("unchecked")
+    static <T extends Ptr> T make(long addr, CType t) { P p = new P(addr, t); return (T) (t.view == null ? p : t.view.apply(p)); }
     public Ptr str(String s) {                                 // string literal (chars are ISO-8859-1 bytes)
         return strings.computeIfAbsent(s, k -> {
             byte[] b = k.getBytes(StandardCharsets.ISO_8859_1);
@@ -102,7 +105,7 @@ public final class Mem {
             return new P(blk.addr, CType.I8);
         });
     }
-    public Ptr copy(Ptr dst, Ptr src, long n) { System.arraycopy(heap, check(src.addr(), (int) n), heap, check(dst.addr(), (int) n), (int) n); return dst; }
+    public <T extends Ptr> T copy(T dst, Ptr src, long n) { System.arraycopy(heap, check(src.addr(), (int) n), heap, check(dst.addr(), (int) n), (int) n); return dst; }
     public String string(Ptr p) {                               // C string -> Java String
         int a = (int) p.addr(), e = a;
         while (heap[e] != 0) e++;
@@ -132,7 +135,7 @@ public final class Mem {
     public static long first(long a, Object b) { return a; }
     public static float first(float a, Object b) { return a; }
     public static double first(double a, Object b) { return a; }
-    public static Ptr first(Ptr a, Object b) { return a; }
+    public static <T extends Ptr> T first(T a, Object b) { return a; }
     public static <T> T seq(Object a, T b) { return b; }
     public static void eval(Object o) {}
     public static double u2d(long v) { return v >= 0 ? v : ((v >>> 1) | (v & 1)) * 2.0; }
@@ -146,9 +149,9 @@ final class P implements Ptr {
     private int at(int n) { return Mem.get().check(a, n); }
     public long addr() { return a; }
     public CType type() { return t; }
-    public Ptr add(long n) { return new P(a + n * t.size, t); }
-    public Ptr off(long b) { return new P(a + b, t); }
-    public Ptr cast(CType nt) { return new P(a, nt); }
+    public Ptr add(long n) { return Mem.make(a + n * t.size, t); }
+    public Ptr off(long b) { return Mem.make(a + b, t); }
+    public Ptr cast(CType nt) { return Mem.make(a, nt); }
     public long diff(Ptr o) { return (a - o.addr()) / t.size; }
     public byte i8() { return h()[at(1)]; }
     public byte i8s(byte v) { h()[at(1)] = v; return v; }
@@ -163,7 +166,7 @@ final class P implements Ptr {
     public double f64() { return (double) Mem.HD.get(h(), at(8)); }
     public double f64s(double v) { Mem.HD.set(h(), at(8), v); return v; }
     public Ptr ptr(CType pt) { return Mem.get().ptr(i64(), pt); }
-    public Ptr ptrs(Ptr v) { i64s(v.addr()); return v; }
+    public <T extends Ptr> T ptrs(T v) { i64s(v.addr()); return v; }
     @Override public boolean equals(Object o) { return o instanceof Ptr p && p.addr() == a; }
     @Override public int hashCode() { return Long.hashCode(a); }
     @Override public String toString() { Mem.Block b = Mem.get().lookup(a); return "(" + t + "*)0x" + Long.toHexString(a) + (b == null ? "" : " in " + b); }
